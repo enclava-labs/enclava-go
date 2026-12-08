@@ -104,7 +104,15 @@ type AuthIdentity struct {
 // callers distinguish "no such row" (deny) from a store failure.
 var ErrNotFound = errors.New("auth: not found")
 
-// OIDCProvider is a tenant-configured identity provider row.
+// EnvOIDCProviderID is the id of the provider row startup writes from the
+// OIDC_* environment; it is also the {provider} segment of its login URLs.
+const EnvOIDCProviderID = "env"
+
+// OIDCProvider is a tenant-configured identity provider row. EnvManaged
+// marks the one row the process environment owns: only it creates users on
+// first login — JITRole names the role an unknown subject receives (empty
+// refuses it) and AdminSubjects are the subjects that hold the admin role.
+// Every other row binds identities through the explicit link step.
 type OIDCProvider struct {
 	ID              string
 	Name            string
@@ -113,6 +121,9 @@ type OIDCProvider struct {
 	ClientSecretRef string
 	RedirectPath    string
 	Enabled         bool
+	EnvManaged      bool
+	JITRole         string
+	AdminSubjects   []string
 	CreatedAt       time.Time
 }
 
@@ -158,6 +169,9 @@ type IdentityRepository interface {
 	CreateRole(ctx context.Context, tenantID string, r Role) error
 	AssignRole(ctx context.Context, tenantID, userID, roleID string) error
 	RolesForUser(ctx context.Context, tenantID, userID string) ([]Role, error)
+	// GetRoleByName resolves a role by its tenant-unique name; ErrNotFound
+	// when the tenant has no such role.
+	GetRoleByName(ctx context.Context, tenantID, name string) (Role, error)
 
 	// Users.
 	CreateUser(ctx context.Context, tenantID string, u User) error
@@ -165,6 +179,10 @@ type IdentityRepository interface {
 	// transaction: an unknown role id returns ErrNotFound and no user row is
 	// left behind (ADM-I01). Returned user carries the stored created_at.
 	CreateUserWithRoles(ctx context.Context, tenantID string, u User, roleIDs []string) (User, error)
+	// CreateUserWithIdentity is CreateUserWithRoles plus the issuer+subject
+	// link in the same transaction: a first login leaves either a user that
+	// can sign in again or nothing at all.
+	CreateUserWithIdentity(ctx context.Context, tenantID string, u User, roleIDs []string, a AuthIdentity) (User, error)
 	GetUser(ctx context.Context, tenantID, userID string) (User, error)
 	GetUserByEmail(ctx context.Context, tenantID, email string) (User, error)
 	UpdateUserStatus(ctx context.Context, tenantID, userID, status string) error
@@ -183,9 +201,10 @@ type IdentityRepository interface {
 	UpdateAPIKey(ctx context.Context, tenantID string, k APIKeyRecord) error
 	RevokeAPIKey(ctx context.Context, tenantID, id string, at time.Time) error
 	TouchAPIKeyUsage(ctx context.Context, tenantID, id string, at time.Time) error
-	// FindKeyCandidates is the pre-authentication locator: verify the secret,
+	// FindKeyCandidates is the pre-authentication locator: rows whose stored
+	// digest equals one of the presented key's digests. Verify the secret,
 	// expiry and revocation before trusting the row's tenant.
-	FindKeyCandidates(ctx context.Context, prefix string) ([]APIKeyRecord, error)
+	FindKeyCandidates(ctx context.Context, prefix string, digests []string) ([]APIKeyRecord, error)
 
 	// Sessions.
 	CreateSession(ctx context.Context, tenantID string, s Session) error
@@ -210,6 +229,12 @@ type IdentityRepository interface {
 	CreateOIDCProvider(ctx context.Context, tenantID string, p OIDCProvider) error
 	GetOIDCProvider(ctx context.Context, tenantID, id string) (OIDCProvider, error)
 	ListOIDCProviders(ctx context.Context, tenantID string) ([]OIDCProvider, error)
+	// UpsertEnvOIDCProvider writes the tenant's environment-owned provider
+	// row (id EnvOIDCProviderID), replacing every field of an earlier one.
+	UpsertEnvOIDCProvider(ctx context.Context, tenantID string, p OIDCProvider) error
+	// DisableEnvOIDCProvider turns the tenant's environment-owned row off —
+	// the state after the OIDC_* values are removed. No row is a no-op.
+	DisableEnvOIDCProvider(ctx context.Context, tenantID string) error
 	// table; ConsumeOIDCState is the atomic single-use transition
 	// (UPDATE ... WHERE consumed_at IS NULL): a second consume reports
 	// ErrNotFound, which callers treat as invalid/replayed state.

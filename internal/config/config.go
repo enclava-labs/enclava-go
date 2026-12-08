@@ -110,6 +110,37 @@ type Config struct {
 	// deferred for the extraction worker before it fails terminally
 	// (EXTRACT_WORKER_MAX_WAIT, default 24h).
 	ExtractWorkerMaxWait time.Duration
+	// SeedModelPrices (SEED_MODEL_PRICES, default false) makes startup bind
+	// the env provider's models and write their price rows. The standalone
+	// image sets it; a plain start of the binary seeds nothing.
+	SeedModelPrices bool
+	// ModelRates is the raw MODEL_RATES rate-card list
+	// ("model=input:output[:cached]" in micros per 1,000,000 tokens, entries
+	// separated by ';') that seed applies; a model without a card is seeded
+	// at rate 0.
+	ModelRates string
+	// The sign-in provider configured from the environment. OIDCIssuerURL
+	// (OIDC_ISSUER_URL), OIDCClientID (OIDC_CLIENT_ID) and the client secret
+	// (OIDC_CLIENT_SECRET) are set together or not at all; the secret is
+	// never copied here — OIDCClientSecretRef is the "env:OIDC_CLIENT_SECRET"
+	// reference auth resolves at login, empty when the variable is unset.
+	OIDCIssuerURL       string
+	OIDCClientID        string
+	OIDCClientSecretRef string
+	// OIDCRedirectPath (OIDC_REDIRECT_PATH) is the callback path registered
+	// with the issuer, appended to the browser-facing origin.
+	OIDCRedirectPath string
+	// OIDCAdminSubjects (OIDC_ADMIN_SUBJECTS, comma-separated) are the
+	// issuer subjects that hold the admin role.
+	OIDCAdminSubjects []string
+	// OIDCJITRole (OIDC_JIT_ROLE, default "member") is the role name every
+	// other subject receives on first login; set to empty, unknown subjects
+	// are refused.
+	OIDCJITRole string
+	// LocalPasswordLogin (LOCAL_PASSWORD_LOGIN, default true) keeps the
+	// dashboard's email+password sign-in; false leaves the configured
+	// issuer as the only way in.
+	LocalPasswordLogin bool
 }
 
 func Load() (Config, error) {
@@ -196,6 +227,21 @@ func Load() (Config, error) {
 		if _, err := strconv.ParseBool(raw); err != nil {
 			return Config{}, fmt.Errorf("METRICS_AUTH_DISABLED must be a boolean")
 		}
+	}
+	if raw := os.Getenv("SEED_MODEL_PRICES"); raw != "" {
+		seed, err := strconv.ParseBool(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("SEED_MODEL_PRICES must be a boolean")
+		}
+		cfg.SeedModelPrices = seed
+	}
+	cfg.ModelRates = strings.TrimSpace(os.Getenv("MODEL_RATES"))
+	// The PRIVATEMODE_* fallback covers the OPENAI_COMPATIBLE_* pair only as
+	// a whole: pairing one explicit value with the other provider's key or
+	// origin would send a credential to the wrong host.
+	if (os.Getenv("OPENAI_COMPATIBLE_BASE_URL") == "") != (os.Getenv("OPENAI_COMPATIBLE_API_KEY") == "") {
+		cfg.OpenAICompatibleBaseURL = strings.TrimSpace(os.Getenv("OPENAI_COMPATIBLE_BASE_URL"))
+		cfg.OpenAICompatibleAPIKey = strings.TrimSpace(os.Getenv("OPENAI_COMPATIBLE_API_KEY"))
 	}
 	if cfg.Provider == "openai" {
 		cfg.Provider = "privatemode"
@@ -332,8 +378,56 @@ func Load() (Config, error) {
 		}
 		cfg.PublicBaseURL = raw
 	}
+	if err := loadSignIn(&cfg); err != nil {
+		return Config{}, err
+	}
 
 	return cfg, nil
+}
+
+// loadSignIn reads the OIDC_* sign-in provider and LOCAL_PASSWORD_LOGIN.
+// A half-configured provider and a deployment with no way to sign in both
+// fail at Load instead of at the first login.
+func loadSignIn(cfg *Config) error {
+	cfg.OIDCIssuerURL = strings.TrimSpace(os.Getenv("OIDC_ISSUER_URL"))
+	cfg.OIDCClientID = strings.TrimSpace(os.Getenv("OIDC_CLIENT_ID"))
+	if os.Getenv("OIDC_CLIENT_SECRET") != "" {
+		cfg.OIDCClientSecretRef = "env:OIDC_CLIENT_SECRET"
+	}
+	configured := cfg.OIDCIssuerURL != ""
+	if configured != (cfg.OIDCClientID != "") || configured != (cfg.OIDCClientSecretRef != "") {
+		return fmt.Errorf("OIDC_ISSUER_URL, OIDC_CLIENT_ID and OIDC_CLIENT_SECRET must be set together")
+	}
+	if configured {
+		u, err := url.Parse(cfg.OIDCIssuerURL)
+		if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+			return fmt.Errorf("OIDC_ISSUER_URL must be an absolute URL such as https://id.example.com")
+		}
+	}
+	// The dashboard routes only /auth/oidc/.../callback to the callback handler.
+	cfg.OIDCRedirectPath = strings.TrimSpace(getEnv("OIDC_REDIRECT_PATH", "/auth/oidc/"+auth.EnvOIDCProviderID+"/callback"))
+	if !strings.HasPrefix(cfg.OIDCRedirectPath, "/auth/oidc/") || !strings.HasSuffix(cfg.OIDCRedirectPath, "/callback") {
+		return fmt.Errorf("OIDC_REDIRECT_PATH must have the form /auth/oidc/<name>/callback")
+	}
+	cfg.OIDCAdminSubjects = getEnvList("OIDC_ADMIN_SUBJECTS")
+	// Set-but-empty is a value here (refuse unknown subjects), so getEnv's
+	// empty-means-default does not fit.
+	cfg.OIDCJITRole = "member"
+	if raw, ok := os.LookupEnv("OIDC_JIT_ROLE"); ok {
+		cfg.OIDCJITRole = strings.TrimSpace(raw)
+	}
+	cfg.LocalPasswordLogin = true
+	if raw := os.Getenv("LOCAL_PASSWORD_LOGIN"); raw != "" {
+		enabled, err := strconv.ParseBool(raw)
+		if err != nil {
+			return fmt.Errorf("LOCAL_PASSWORD_LOGIN must be a boolean")
+		}
+		cfg.LocalPasswordLogin = enabled
+	}
+	if !cfg.LocalPasswordLogin && !configured {
+		return fmt.Errorf("LOCAL_PASSWORD_LOGIN=false requires OIDC_ISSUER_URL, OIDC_CLIENT_ID and OIDC_CLIENT_SECRET")
+	}
+	return nil
 }
 
 // parseSecretBindings decodes the SECRET_BINDINGS list. Format:

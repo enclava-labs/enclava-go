@@ -24,6 +24,7 @@
       <button class="btn primary" type="submit">Link account</button>
     </form>
     {{else}}
+    {{if .PasswordDisabled}}<h1 class="card-title">Sign in</h1>{{end}}
     {{if .Providers}}
     <div class="stack">
       {{range .Providers}}
@@ -31,6 +32,7 @@
       {{end}}
     </div>
     {{end}}
+    {{if not .PasswordDisabled}}
     <form method="post" action="/dashboard/login" autocomplete="off">
       <h1 class="card-title">Sign in</h1>
       <input type="hidden" name="return_to" value="{{.ReturnTo}}">
@@ -40,6 +42,7 @@
       <input class="field" type="password" id="password" name="password" required autocomplete="current-password"{{if .Email}} autofocus{{end}}></p>
       <button class="btn primary" type="submit">Sign in</button>
     </form>
+    {{end}}
     {{end}}
     <p class="muted">Secure, confidential AI processing for your organisation.</p>
   </div>

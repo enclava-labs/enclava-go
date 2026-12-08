@@ -2,6 +2,7 @@ services:
   enclava:
     build:
       context: .
+      target: runtime
     env_file:
       - .env
     environment:
@@ -41,6 +42,7 @@ services:
   extract-worker:
     build:
       context: .
+      target: runtime
     entrypoint: ["/usr/local/bin/app", "extract-worker"]
     network_mode: none
     read_only: true

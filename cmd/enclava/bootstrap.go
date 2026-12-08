@@ -77,7 +77,9 @@ var bootstrapRoles = []bootstrapRole{
 // public anyway. There is no HTTP signup: database access is the authorization.
 func runBootstrap(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("bootstrap", flag.ContinueOnError)
-	tenantSlug := fs.String("tenant", "default", "slug for the first tenant")
+	// The server seeds and the dashboard signs in to one tenant only; any
+	// other slug gets a tenant nobody can log in to, so that one is the default.
+	tenantSlug := fs.String("tenant", "", "slug for the first tenant (default: SESSION_TENANT_SLUG, the tenant the dashboard signs in to)")
 	email := fs.String("email", "admin@local", "admin user email")
 	name := fs.String("name", "Administrator", "admin display name")
 	passwordFlag := fs.String("password", "", "fixed admin password (default: generated, printed once)")
@@ -89,9 +91,6 @@ func runBootstrap(ctx context.Context, args []string) error {
 		return err
 	}
 	*tenantSlug = strings.TrimSpace(*tenantSlug)
-	if *tenantSlug == "" {
-		return errors.New("--tenant must be non-empty")
-	}
 	if strings.TrimSpace(*email) == "" {
 		return errors.New("--email must be non-empty")
 	}
@@ -104,6 +103,9 @@ func runBootstrap(ctx context.Context, args []string) error {
 	cfg, err := config.Load()
 	if err != nil {
 		return err
+	}
+	if *tenantSlug == "" {
+		*tenantSlug = cfg.SessionTenantSlug
 	}
 	db, err := postgres.Open(ctx, cfg.DatabaseURL) // applies pending migrations
 	if err != nil {

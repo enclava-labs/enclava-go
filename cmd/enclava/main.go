@@ -139,6 +139,10 @@ func serve() error {
 	if err != nil {
 		return fmt.Errorf("config error: %w", err)
 	}
+	modelRates, err := parseModelRates(cfg.ModelRates)
+	if err != nil {
+		return fmt.Errorf("config error: MODEL_RATES: %w", err)
+	}
 	// Route native PDF/OCR to the extract-worker sidecar when configured; this
 	// must precede any ProbeNative call in serve.
 	if cfg.ExtractWorkerSocket != "" {
@@ -308,6 +312,36 @@ func serve() error {
 		return fmt.Errorf("extract settings seed error: %w", err)
 	}
 
+	// First-boot provisioning the standalone image asks for
+	// (SEED_MODEL_PRICES): bind the models the env provider reports and seed
+	// their price rows, because a model without one is refused with
+	// price_missing. A provider that is down must not keep the instance from
+	// booting, so a failure retries in the background.
+	if cfg.SeedModelPrices {
+		prov := &provisioner{
+			provider: provider, endpoints: endpointsRepo,
+			billingRepo: billingRepo, billingSvc: billingSvc,
+			rates: modelRates, discoveryTimeout: cfg.ProviderProbeTimeout,
+		}
+		syncEnvModels := func(ctx context.Context) error {
+			return prov.syncEnvModels(ctx, bootstrapTenantID, cfg.Provider)
+		}
+		if err := syncEnvModels(ctx); err != nil {
+			log.Printf("env endpoint model sync failed, retrying every %s: %v", envModelSyncRetry, err)
+			go retryEnvModelSync(ctx, envModelSyncRetry, syncEnvModels)
+		}
+	}
+
+	// Sign-in configured from the environment belongs to the tenant the
+	// dashboard logs in to.
+	loginTenantID, err := ensureTenant(ctx, identityRepo, cfg.SessionTenantSlug, cfg.SessionTenantSlug)
+	if err != nil {
+		return fmt.Errorf("login tenant error: %w", err)
+	}
+	if err := ensureEnvOIDCProvider(ctx, cfg, identityRepo, loginTenantID); err != nil {
+		return fmt.Errorf("oidc provider seed error: %w", err)
+	}
+
 	qdrantClient := rag.NewQdrantClient(cfg.QdrantURL, cfg.UpstreamTimeout)
 	ragSvc := rag.NewService(ragRepo, qdrantClient, inferenceSvc, cfg.DefaultEmbeddingModel, artifactStore, jobsSvc)
 	ragSvc.SetDefaultEmbeddingDimensions(cfg.DefaultEmbeddingDimensions)
@@ -459,6 +493,7 @@ func serve() error {
 	sessionAuth := httpx.NewSessionAuth(authSvc, auth.NewOIDCService(identityRepo, auth.EnvSecretResolver), cfg.SessionTTL, httpx.DashboardAuthTemplates(), cfg.SessionTenantSlug)
 	sessionAuth.SetSecurityAudit(auditRepo)
 	sessionAuth.SetTrustProxy(cfg.TrustProxyHeaders)
+	sessionAuth.SetLocalPasswordLogin(cfg.LocalPasswordLogin)
 
 	app := httpx.NewApp(
 		authSvc,
@@ -601,15 +636,9 @@ func envCredentialName(cfg config.Config) string {
 // inference-purpose binding is returned for the resolver (an operator
 // SECRET_BINDINGS entry for the same ref wins instead).
 func ensureEnvEndpoint(ctx context.Context, identity *postgres.IdentityRepo, endpoints *postgres.EndpointsRepo, cfg config.Config, provider llm.Provider) (*auth.SecretBinding, error) {
-	tenantID, err := identity.GetTenantBySlug(ctx, "bootstrap")
+	tenantID, err := ensureTenant(ctx, identity, "bootstrap", "Bootstrap")
 	if err != nil {
-		if !errors.Is(err, auth.ErrNotFound) {
-			return nil, fmt.Errorf("lookup bootstrap tenant: %w", err)
-		}
-		tenantID, err = identity.CreateTenant(ctx, "bootstrap", "Bootstrap")
-		if err != nil {
-			return nil, fmt.Errorf("create bootstrap tenant: %w", err)
-		}
+		return nil, err
 	}
 	seed := runtimeProviderConfig(cfg)
 	seed.TenantID = tenantID
@@ -646,6 +675,23 @@ func ensureEnvEndpoint(ctx context.Context, identity *postgres.IdentityRepo, end
 		return nil, fmt.Errorf("seed env endpoint: %w", err)
 	}
 	return binding, nil
+}
+
+// ensureTenant returns the id of the tenant with the given slug, creating
+// the bare row when it does not exist yet (`enclava bootstrap` adopts it).
+func ensureTenant(ctx context.Context, identity *postgres.IdentityRepo, slug, displayName string) (string, error) {
+	tenantID, err := identity.GetTenantBySlug(ctx, slug)
+	if err == nil {
+		return tenantID, nil
+	}
+	if !errors.Is(err, auth.ErrNotFound) {
+		return "", fmt.Errorf("lookup tenant %q: %w", slug, err)
+	}
+	tenantID, err = identity.CreateTenant(ctx, slug, displayName)
+	if err != nil {
+		return "", fmt.Errorf("create tenant %q: %w", slug, err)
+	}
+	return tenantID, nil
 }
 
 func buildProvider(cfg config.Config) (llm.Provider, error) {

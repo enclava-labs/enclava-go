@@ -270,6 +270,22 @@ func (r *IdentityRepo) GetRole(ctx context.Context, tenantID, roleID string) (au
 	return role, nil
 }
 
+// GetRoleByName fetches the role holding the tenant-unique name;
+// auth.ErrNotFound when absent.
+func (r *IdentityRepo) GetRoleByName(ctx context.Context, tenantID, name string) (auth.Role, error) {
+	var id string
+	err := r.db.QueryRowContext(ctx,
+		`SELECT id FROM roles WHERE tenant_id = $1::uuid AND name = $2`,
+		tenantID, name).Scan(&id)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) || isInvalidUUID(err) {
+			return auth.Role{}, auth.ErrNotFound
+		}
+		return auth.Role{}, fmt.Errorf("get role by name: %w", err)
+	}
+	return r.GetRole(ctx, tenantID, id)
+}
+
 // RoleUsers lists the users a role is assigned to (tenant-scoped).
 func (r *IdentityRepo) RoleUsers(ctx context.Context, tenantID, roleID string) ([]string, error) {
 	rows, err := r.db.QueryContext(ctx,
@@ -718,6 +734,17 @@ func (r *IdentityRepo) CreateUser(ctx context.Context, tenantID string, u auth.U
 // unknown role returns auth.ErrNotFound and a rolled-back attempt leaves no
 // user behind (ADM-I01). RETURNING fills the stored created_at.
 func (r *IdentityRepo) CreateUserWithRoles(ctx context.Context, tenantID string, u auth.User, roleIDs []string) (auth.User, error) {
+	return r.createUser(ctx, tenantID, u, roleIDs, nil)
+}
+
+// CreateUserWithIdentity is CreateUserWithRoles with the user's external
+// issuer+subject link written in the same transaction — a taken
+// issuer+subject rolls the user back.
+func (r *IdentityRepo) CreateUserWithIdentity(ctx context.Context, tenantID string, u auth.User, roleIDs []string, a auth.AuthIdentity) (auth.User, error) {
+	return r.createUser(ctx, tenantID, u, roleIDs, &a)
+}
+
+func (r *IdentityRepo) createUser(ctx context.Context, tenantID string, u auth.User, roleIDs []string, identity *auth.AuthIdentity) (auth.User, error) {
 	status := u.Status
 	if status == "" {
 		status = "active"
@@ -752,6 +779,16 @@ func (r *IdentityRepo) CreateUserWithRoles(ctx context.Context, tenantID string,
 				 VALUES ($1::uuid, $2, $3) ON CONFLICT DO NOTHING`,
 				tenantID, u.ID, roleID); err != nil {
 				return fmt.Errorf("assign role %s: %w", roleID, err)
+			}
+		}
+		if identity != nil {
+			if _, err := tx.ExecContext(ctx,
+				`INSERT INTO auth_identities
+				 (tenant_id, id, user_id, issuer, subject, linked_at, linked_by_user_id)
+				 VALUES ($1::uuid, $2, $3, $4, $5, $6, $7)`,
+				tenantID, identity.ID, u.ID, identity.Issuer, identity.Subject,
+				identity.LinkedAt, nullStr(identity.LinkedByUserID)); err != nil {
+				return fmt.Errorf("record auth identity: %w", err)
 			}
 		}
 		created = row
@@ -1140,16 +1177,16 @@ func (r *IdentityRepo) SetAPIKeySecret(ctx context.Context, tenantID, id, prefix
 	return nil
 }
 
-// FindKeyCandidates is a pre-authentication locator: it intentionally scans
-// key_prefix across ALL tenants, bounded at 50 rows. The service verifies the
-// secret, expiry and revocation before trusting the row's tenant_id.
-func (r *IdentityRepo) FindKeyCandidates(ctx context.Context, prefix string) ([]auth.APIKeyRecord, error) {
+// FindKeyCandidates is a pre-authentication locator: the key is matched by
+// the digests the presented secret produces under every hash algorithm, so
+// no tenant can crowd another's key out of a bounded prefix window. The
+// service still verifies the secret, expiry and revocation before trusting
+// the row's tenant_id.
+func (r *IdentityRepo) FindKeyCandidates(ctx context.Context, prefix string, digests []string) ([]auth.APIKeyRecord, error) {
 	rows, err := r.db.QueryContext(ctx,
 		`SELECT `+apiKeyColumns+` FROM api_keys
-		 WHERE key_prefix = $1 AND revoked_at IS NULL
-		 ORDER BY created_at
-		 LIMIT 50`,
-		prefix)
+		 WHERE key_prefix = $1 AND key_hash = ANY($2) AND revoked_at IS NULL`,
+		prefix, digests)
 	if err != nil {
 		return nil, fmt.Errorf("find key candidates: %w", err)
 	}
@@ -1477,15 +1514,17 @@ func (r *IdentityRepo) FindDelegation(ctx context.Context, tenantID, delegatorUs
 // --- OIDC providers --------------------------------------------------------
 
 const oidcProviderColumns = `id, name, issuer, client_id, client_secret_ref,
-	redirect_path, enabled, created_at`
+	redirect_path, enabled, env_managed, jit_role, admin_subjects, created_at`
 
 func scanOIDCProvider(row rowScanner) (auth.OIDCProvider, error) {
 	var p auth.OIDCProvider
+	var adminSubjects json.RawMessage
 	err := row.Scan(&p.ID, &p.Name, &p.Issuer, &p.ClientID, &p.ClientSecretRef,
-		&p.RedirectPath, &p.Enabled, &p.CreatedAt)
+		&p.RedirectPath, &p.Enabled, &p.EnvManaged, &p.JITRole, &adminSubjects, &p.CreatedAt)
 	if err != nil {
 		return auth.OIDCProvider{}, err
 	}
+	p.AdminSubjects = scopeSlice(adminSubjects)
 	return p, nil
 }
 
@@ -1538,6 +1577,48 @@ func (r *IdentityRepo) CreateOIDCProvider(ctx context.Context, tenantID string, 
 		p.RedirectPath, p.Enabled)
 	if err != nil {
 		return fmt.Errorf("create oidc provider: %w", err)
+	}
+	return nil
+}
+
+// UpsertEnvOIDCProvider writes the tenant's environment-owned row under its
+// fixed id. Startup calls it on every boot, so it replaces whatever an
+// earlier boot stored and re-enables a row DisableEnvOIDCProvider turned off.
+func (r *IdentityRepo) UpsertEnvOIDCProvider(ctx context.Context, tenantID string, p auth.OIDCProvider) error {
+	adminSubjects, err := scopesJSON(p.AdminSubjects)
+	if err != nil {
+		return fmt.Errorf("upsert env oidc provider: marshal admin subjects: %w", err)
+	}
+	_, err = r.db.ExecContext(ctx,
+		`INSERT INTO oidc_providers
+		 (tenant_id, id, name, issuer, client_id, client_secret_ref,
+		  redirect_path, enabled, env_managed, jit_role, admin_subjects)
+		 VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, true, true, $8, $9::jsonb)
+		 ON CONFLICT (tenant_id, id) DO UPDATE SET
+		   name = EXCLUDED.name, issuer = EXCLUDED.issuer,
+		   client_id = EXCLUDED.client_id,
+		   client_secret_ref = EXCLUDED.client_secret_ref,
+		   redirect_path = EXCLUDED.redirect_path,
+		   enabled = true, env_managed = true,
+		   jit_role = EXCLUDED.jit_role,
+		   admin_subjects = EXCLUDED.admin_subjects`,
+		tenantID, auth.EnvOIDCProviderID, p.Name, p.Issuer, p.ClientID,
+		p.ClientSecretRef, p.RedirectPath, p.JITRole, adminSubjects)
+	if err != nil {
+		return fmt.Errorf("upsert env oidc provider: %w", err)
+	}
+	return nil
+}
+
+// DisableEnvOIDCProvider turns the tenant's environment-owned row off; a
+// tenant that never had one is left untouched.
+func (r *IdentityRepo) DisableEnvOIDCProvider(ctx context.Context, tenantID string) error {
+	_, err := r.db.ExecContext(ctx,
+		`UPDATE oidc_providers SET enabled = false
+		 WHERE tenant_id = $1::uuid AND env_managed`,
+		tenantID)
+	if err != nil {
+		return fmt.Errorf("disable env oidc provider: %w", err)
 	}
 	return nil
 }

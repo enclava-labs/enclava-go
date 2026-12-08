@@ -108,7 +108,13 @@ func (s *Service) Authenticate(ctx context.Context, plaintext string) (Principal
 		return Principal{}, errInvalidCredential
 	}
 	prefix := plaintext[:8]
-	candidates, err := s.repo.FindKeyCandidates(ctx, prefix)
+	digests, err := s.keyDigests(plaintext)
+	if err != nil {
+		return Principal{}, err
+	}
+	// Matched on the digest, never on a bounded prefix window: no tenant can
+	// keep another tenant's key out of the result by minting many keys.
+	candidates, err := s.repo.FindKeyCandidates(ctx, prefix, digests)
 	if err != nil {
 		return Principal{}, fmt.Errorf("lookup API key: %w", err)
 	}
@@ -376,4 +382,18 @@ func hashAPIKeyWithAlgo(key, algo string, pepper []byte) (string, error) {
 	default:
 		return "", fmt.Errorf("unknown API key hash algo: %s", algo)
 	}
+}
+
+// keyDigests is the presented key under every hash algorithm this deployment
+// can compute; a stored row matches at most one of them.
+func (s *Service) keyDigests(plaintext string) ([]string, error) {
+	plain, err := hashAPIKeyWithAlgo(plaintext, HashAlgoSHA256, nil)
+	if err != nil {
+		return nil, err
+	}
+	digests := []string{plain}
+	if mac, err := hashAPIKeyWithAlgo(plaintext, HashAlgoHMACSHA256, s.pepper); err == nil {
+		digests = append(digests, mac)
+	}
+	return digests, nil
 }

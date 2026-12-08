@@ -99,6 +99,7 @@ func newStubOIDCProvider(t *testing.T, db *postgres.DB) *stubOIDCProvider {
 
 var stubEmail = "stub-user@example.com"
 var stubEmailVerified = true
+var stubName = ""
 
 func (p *stubOIDCProvider) signIDToken(subject, nonce, email string, emailVerified bool) string {
 	header, _ := json.Marshal(map[string]any{"alg": "RS256", "kid": p.kid, "typ": "JWT"})
@@ -111,6 +112,7 @@ func (p *stubOIDCProvider) signIDToken(subject, nonce, email string, emailVerifi
 		"nonce":          nonce,
 		"email":          email,
 		"email_verified": emailVerified,
+		"name":           stubName,
 	})
 	part := base64.RawURLEncoding.EncodeToString(header) + "." +
 		base64.RawURLEncoding.EncodeToString(claims)

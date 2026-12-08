@@ -255,3 +255,41 @@ func TestBootstrapRejectsShortPassword(t *testing.T) {
 		t.Fatalf("short --password error = %v, want the policy message", err)
 	}
 }
+
+// TestBootstrapDefaultsToSessionTenant: with no --tenant the command sets up
+// the tenant the dashboard signs in to — "bootstrap" unless
+// SESSION_TENANT_SLUG names another — and never a stray "default" one.
+func TestBootstrapDefaultsToSessionTenant(t *testing.T) {
+	db, dsn := testdb.NewWithDSN(t)
+	bin, env := bootstrapBinary(t, dsn)
+	ctx := context.Background()
+	for _, tc := range []struct{ sessionSlug, want string }{
+		{"", "bootstrap"},
+		{"acme", "acme"},
+	} {
+		cmd := exec.Command(bin, "bootstrap", "--email", "a@b.c") //nolint:gosec // test runs the binary it built above
+		cmd.Env = append(append([]string{}, env...), "SESSION_TENANT_SLUG="+tc.sessionSlug)
+		output, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("bootstrap with SESSION_TENANT_SLUG=%q: %v\n%s", tc.sessionSlug, err, output)
+		}
+		if !strings.Contains(string(output), "tenant "+tc.want+" created") {
+			t.Fatalf("SESSION_TENANT_SLUG=%q: bootstrap did not report tenant %q: %s", tc.sessionSlug, tc.want, output)
+		}
+		var admins int
+		if err := db.SQL.QueryRowContext(ctx,
+			`SELECT count(*) FROM users u JOIN tenants t ON t.id = u.tenant_id WHERE t.slug = $1`, tc.want).Scan(&admins); err != nil {
+			t.Fatalf("query %s admins: %v", tc.want, err)
+		}
+		if admins != 1 {
+			t.Fatalf("admin users in tenant %q = %d, want 1", tc.want, admins)
+		}
+	}
+	var tenants int
+	if err := db.SQL.QueryRowContext(ctx, `SELECT count(*) FROM tenants`).Scan(&tenants); err != nil {
+		t.Fatalf("count tenants: %v", err)
+	}
+	if tenants != 2 {
+		t.Fatalf("tenants = %d, want only bootstrap and acme", tenants)
+	}
+}

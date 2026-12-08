@@ -6,22 +6,33 @@
 // records linked_by). When no matching user exists there is no automatic
 // provisioning on this path; the same link challenge decides which account
 // binds. Identical emails never merge accounts.
+//
+// The one exception is the provider the process environment owns
+// (OIDCProvider.EnvManaged): its unknown subjects get their own new account
+// on first login (provisionUser) and are never offered the link step.
 package auth
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 )
+
+// AdminRoleName is the seeded workspace-admin role (`enclava bootstrap`)
+// that every subject in an environment-owned provider's AdminSubjects holds.
+const AdminRoleName = "admin"
 
 // resolveIdentity maps a verified issuer+subject to a tenant user through
 // stored auth_identities. Linked → the user (disabled status denies). Not
 // linked → LinkRequired with a one-shot challenge row carrying the verified
 // subject/email and the candidate user — the callback renders the link
-// step; no session is ever issued here.
-func (o *OIDCService) resolveIdentity(ctx context.Context, tenantID string, provider OIDCProvider, subject, email string, emailVerified bool, returnTo string) (FlowResult, error) {
+// step; no session is ever issued here. The environment-owned provider
+// creates the account instead.
+func (o *OIDCService) resolveIdentity(ctx context.Context, tenantID string, provider OIDCProvider, subject, email string, emailVerified bool, name, returnTo string) (FlowResult, error) {
 	if subject == "" {
 		return FlowResult{}, errors.New("id_token missing subject")
 	}
@@ -35,9 +46,23 @@ func (o *OIDCService) resolveIdentity(ctx context.Context, tenantID string, prov
 		if user.Status != "active" {
 			return FlowResult{}, errors.New("user is disabled")
 		}
+		if provider.EnvManaged && slices.Contains(provider.AdminSubjects, subject) {
+			// Listed after the account existed: raised on this login. The
+			// assignment is idempotent, and unlisting never takes it away.
+			role, err := o.repo.GetRoleByName(ctx, tenantID, AdminRoleName)
+			if err != nil {
+				return FlowResult{}, fmt.Errorf("resolve role %q: %w", AdminRoleName, err)
+			}
+			if err := o.repo.AssignRole(ctx, tenantID, user.ID, role.ID); err != nil {
+				return FlowResult{}, err
+			}
+		}
 		return FlowResult{UserID: user.ID, ReturnTo: returnTo}, nil
 	case !errors.Is(err, ErrNotFound):
 		return FlowResult{}, fmt.Errorf("lookup auth identity: %w", err)
+	}
+	if provider.EnvManaged {
+		return o.provisionUser(ctx, tenantID, provider, subject, email, emailVerified, name, returnTo)
 	}
 
 	// Unlinked identity: find the candidate account by VERIFIED email only —
@@ -54,6 +79,53 @@ func (o *OIDCService) resolveIdentity(ctx context.Context, tenantID string, prov
 		}
 	}
 	return o.newLinkChallenge(ctx, tenantID, provider, subject, email, candidate, returnTo)
+}
+
+// provisionUser creates the account of a subject the environment-owned
+// provider presents for the first time: a user with no password, the role
+// the provider row assigns, and the issuer+subject link, in one
+// transaction. The subject is the identity. The email and name claims are
+// attributes: the email is stored only when the provider verified it and no
+// other account holds it, and it never selects an existing account.
+func (o *OIDCService) provisionUser(ctx context.Context, tenantID string, provider OIDCProvider, subject, email string, emailVerified bool, name, returnTo string) (FlowResult, error) {
+	roleName := provider.JITRole
+	if slices.Contains(provider.AdminSubjects, subject) {
+		roleName = AdminRoleName
+	}
+	if roleName == "" {
+		return FlowResult{}, errors.New("subject is not admitted to this workspace")
+	}
+	role, err := o.repo.GetRoleByName(ctx, tenantID, roleName)
+	if err != nil {
+		return FlowResult{}, fmt.Errorf("resolve role %q: %w", roleName, err)
+	}
+	if !emailVerified {
+		email = ""
+	}
+	if email != "" {
+		if _, err := o.repo.GetUserByEmail(ctx, tenantID, email); err == nil {
+			email = ""
+		} else if !errors.Is(err, ErrNotFound) {
+			return FlowResult{}, fmt.Errorf("lookup user by email: %w", err)
+		}
+	}
+	user := User{
+		ID:          "user_" + randomHex(12),
+		TenantID:    tenantID,
+		Email:       email,
+		DisplayName: cmp.Or(strings.TrimSpace(name), email, subject),
+		Status:      "active",
+	}
+	if _, err := o.repo.CreateUserWithIdentity(ctx, tenantID, user, []string{role.ID}, AuthIdentity{
+		ID:       "aid_" + randomHex(12),
+		UserID:   user.ID,
+		Issuer:   provider.Issuer,
+		Subject:  subject,
+		LinkedAt: time.Now().UTC(),
+	}); err != nil {
+		return FlowResult{}, fmt.Errorf("create first-login user: %w", err)
+	}
+	return FlowResult{UserID: user.ID, ReturnTo: returnTo}, nil
 }
 
 // newLinkChallenge stores a one-shot pending-link oidc_states row. The
