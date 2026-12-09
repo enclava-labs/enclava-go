@@ -5,7 +5,7 @@
 # service in docker-compose.yml.
 ARG QDRANT_VERSION=v1.15.5@sha256:0fb8897412abc81d1c0430a899b9a81eb8328aa634e7242d1bc804c1fe8fe863
 
-FROM golang:1.27.3-alpine AS build
+FROM golang:1.27.3-bookworm AS build
 
 WORKDIR /src
 
@@ -13,7 +13,15 @@ COPY go.mod go.sum ./
 RUN go mod download
 
 COPY . .
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /out/app ./cmd/enclava
+# Build on glibc, not alpine: the confidential-inference-sdk's purego/fakecgo
+# leaves the binary dynamically linked even with CGO off, and an alpine build
+# stamps the musl loader into an ELF whose NEEDED sonames (libdl.so.2,
+# libpthread.so.0) only glibc ships — it execs on neither libc, and the
+# Debian runtime only sees "not found". Assert the interpreter stays one the
+# runtime provides.
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /out/app ./cmd/enclava \
+	&& interp="$(readelf -l /out/app | sed -n 's/.*interpreter: \(.*\)]$/\1/p')" \
+	&& case "$interp" in "" | /lib64/ld-linux-x86-64.so.2) ;; *) echo "app requests a loader the runtime lacks: $interp" >&2; exit 1 ;; esac
 
 FROM qdrant/qdrant:${QDRANT_VERSION} AS qdrant
 
