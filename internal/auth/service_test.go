@@ -409,3 +409,61 @@ func TestPrincipalAllowlists(t *testing.T) {
 		t.Fatalf("malformed grant must deny, got all=%v items=%v", all, items)
 	}
 }
+
+// The key locator matches on the digest: a key stored under either hash
+// algorithm authenticates, and a different secret sharing its 8-character
+// prefix — as every key of one deployment does — matches no row.
+func TestAuthenticateMatchesKeyDigest(t *testing.T) {
+	db := testdb.New(t)
+	repo := postgres.NewIdentityRepo(db)
+	const pepper = "digest-test-pepper"
+	svc := auth.NewService(repo, pepper)
+	tenant := testdb.SeedTenant(t, db, "tenant-"+randName())
+	owner := testdb.SeedUser(t, db, tenant, "digest@example.com", []string{"models.list"})
+	ctx := context.Background()
+	all := auth.EncodeAllowlist(nil, true)
+
+	const prefix = "enc_dgst"
+	plaintexts := map[string]string{}
+	for _, algo := range []string{auth.HashAlgoSHA256, auth.HashAlgoHMACSHA256} {
+		plaintext := prefix + randName() + randName()
+		keyPrefix, hash, usedAlgo, err := auth.HashForStorage(plaintext, algo, pepper)
+		if err != nil {
+			t.Fatalf("hash %s key: %v", algo, err)
+		}
+		if keyPrefix != prefix || usedAlgo != algo {
+			t.Fatalf("stored prefix/algo = %q/%q, want %q/%q", keyPrefix, usedAlgo, prefix, algo)
+		}
+		if err := repo.CreateAPIKey(ctx, tenant, auth.APIKeyRecord{
+			ID: "key_" + algo, TenantID: tenant, OwnerUserID: owner.ID, Name: algo,
+			KeyPrefix: keyPrefix, KeyHash: hash, KeyHashAlgo: usedAlgo,
+			Scopes: all, AllowedModels: all, AllowedTemplates: all, AllowedChatbots: all,
+			AllowedAgents: all, AllowedEndpoints: all, AllowedIPs: all,
+		}); err != nil {
+			t.Fatalf("store %s key: %v", algo, err)
+		}
+		plaintexts[algo] = plaintext
+	}
+
+	for algo, plaintext := range plaintexts {
+		p, err := svc.Authenticate(ctx, plaintext)
+		if err != nil {
+			t.Fatalf("authenticate %s key: %v", algo, err)
+		}
+		if p.CredentialID != "key_"+algo || p.TenantID != tenant {
+			t.Fatalf("%s key resolved credential %q in tenant %q", algo, p.CredentialID, p.TenantID)
+		}
+	}
+	if _, err := svc.Authenticate(ctx, prefix+"not-a-stored-secret"); err == nil {
+		t.Fatal("a wrong secret with a matching prefix must be denied")
+	}
+	// Without the pepper the hmac digest cannot be computed, so that key is
+	// not found; the plain sha256 key still is.
+	unpeppered := auth.NewService(repo, "")
+	if _, err := unpeppered.Authenticate(ctx, plaintexts[auth.HashAlgoHMACSHA256]); err == nil {
+		t.Fatal("an hmac key must not authenticate without the pepper")
+	}
+	if _, err := unpeppered.Authenticate(ctx, plaintexts[auth.HashAlgoSHA256]); err != nil {
+		t.Fatalf("sha256 key without a pepper: %v", err)
+	}
+}

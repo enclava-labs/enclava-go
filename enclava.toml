@@ -1,22 +1,85 @@
+# Enclava deployment of one shifra instance: one signed, digest-pinned image
+# inside an AMD SEV-SNP TEE, one instance per client. The image is the
+# standalone one: the app with its own PostgreSQL and Qdrant on the encrypted
+# volume, because an enclave can reach only the public hosts listed below and
+# nothing outside it can read what the instance keeps.
+# Procedure: docs/deploy-enclava.md
+#
+# `enclava init` would regenerate this file; it is maintained by hand. The
+# `shifra` template in enclava-paas mirrors it and must change with it.
+#
+# Document parsing (Poppler, Tesseract) runs under bubblewrap inside this
+# container, with no network. That needs nested user namespaces and mounts,
+# which is a runtime setting for the workload and not a key in this file.
+# Without it PDF and OCR parsing report themselves unavailable; the rest runs.
+
 [app]
-name = "enclava-go"
+name = "shifra"
 port = 8080
 command = [
   "/bin/sh",
   "-c",
-  "ENCLAVA_CONFIG_DIR=/state/.enclava/config ENCLAVA_REQUIRED_CONFIG_KEYS=ADMIN_EMAIL,ADMIN_PASSWORD,BOOTSTRAP_ENABLED,BOOTSTRAP_API_KEY,API_KEY_HASH_ALGO,API_KEY_PEPPER,INFERENCE_PROVIDER,TINFOIL_API_KEY,TINFOIL_ENCLAVE,TINFOIL_REPO,TINFOIL_VERIFY_AT_START exec /usr/local/bin/enclava-go-cap-entrypoint",
+  # The entrypoint starts PostgreSQL and Qdrant on ENCLAVA_DATA_DIR, then
+  # waits for the keys below before it starts the app. They are the keys the
+  # app refuses to start without in this configuration:
+  #   INFERENCE_PROVIDER           openai_compatible (the LLM router)
+  #   OPENAI_COMPATIBLE_BASE_URL   https://<router host>/v1; the router serves
+  #                                /v1 at its origin root
+  #   OPENAI_COMPATIBLE_API_KEY    secret; this instance's router key
+  #   OIDC_ISSUER_URL              https://id.enclava.ai
+  #   OIDC_CLIENT_ID               this instance's sign-in client
+  #   OIDC_CLIENT_SECRET           secret
+  #   OIDC_ADMIN_SUBJECTS          comma-separated subjects made workspace admins
+  #   BOOTSTRAP_EMAIL              owner's address; read once, on a fresh
+  #                                volume, to create the workspace and its roles
+  # Generated inside the enclave on first boot and kept on the volume, so
+  # nobody outside holds a copy:
+  #   API_KEY_PEPPER               keys the API key hashes; leave undelivered
+  #   ENCLAVA_SECRETS_KEY          seals connector credentials stored from
+  #                                the dashboard; cannot be delivered, the
+  #                                platform reserves keys starting ENCLAVA_
+  # Optional keys, read when delivered:
+  #   API_KEY_HASH_ALGO            the entrypoint defaults it to hmac_sha256
+  #   PUBLIC_BASE_URL              https origin of this instance; connector
+  #                                OAuth redirects are built from it
+  #   BOOTSTRAP_SLUG               workspace slug, default bootstrap; it must
+  #                                equal SESSION_TENANT_SLUG
+  #   MODEL_RATES                  rate cards for the internal usage meter;
+  #                                unset, the price rows the image has the
+  #                                app seed at start are zero-rate
+  #   OIDC_REDIRECT_PATH, OIDC_JIT_ROLE, LOCAL_PASSWORD_LOGIN
+  #   DEFAULT_EMBEDDING_MODEL, DEFAULT_EMBEDDING_DIMENSIONS, UTILITY_MODEL
+  #   METRICS_TOKEN
+  # Never delivered, the entrypoint sets them: DATABASE_URL, QDRANT_URL,
+  # TMPDIR. ENCLAVA_DATA_DIR is fixed here to the storage path below.
+  "ENCLAVA_CONFIG_DIR=/state/.enclava/config ENCLAVA_DATA_DIR=/data ENCLAVA_REQUIRED_CONFIG_KEYS=INFERENCE_PROVIDER,OPENAI_COMPATIBLE_BASE_URL,OPENAI_COMPATIBLE_API_KEY,OIDC_ISSUER_URL,OIDC_CLIENT_ID,OIDC_CLIENT_SECRET,OIDC_ADMIN_SUBJECTS,BOOTSTRAP_EMAIL exec /usr/local/bin/standalone-entrypoint.sh",
 ]
 
+# The image declares /data as its VOLUME. It is the only persistent storage
+# and the only copy of everything on it: destroy deletes it, and nobody
+# outside the enclave can dump it. 16Gi is budgeted as PostgreSQL 3Gi
+# (workspace, chunk text, jobs, usage), Qdrant 6Gi (vectors for about 700k
+# chunks at 1024 dimensions, plus room for one snapshot), stored documents
+# 4Gi, parser and upload scratch 2Gi, 1Gi spare. With the TLS volume that
+# stays inside a 20Gi plan limit.
 [storage]
-paths = ["/state/app-data"]
-size = "5Gi"
+paths = ["/data"]
+size = "16Gi"
 tls_size = "2Gi"
 
+# Every restart boots locked and stays down until it is unlocked.
 [unlock]
 mode = "password"
 
+# CPU: the confidential VM has four vCPUs and the platform's own containers
+# take the rest, so 1500m is the most an app may ask for; more is refused at
+# create. PostgreSQL, Qdrant and the app share it.
+# Memory: 8Gi, budgeted as Qdrant 4Gi (it holds vectors and their index in
+# memory: about 4.5 KB per 1024-dimension chunk, so roughly 700k chunks),
+# PostgreSQL 1Gi, the app 2Gi (request bodies in flight plus parser processes
+# capped at 512Mi each), 1Gi for the page cache both stores rely on.
 [resources]
-cpu = "4"
+cpu = "1500m"
 memory = "8Gi"
 
 [health]
@@ -24,46 +87,74 @@ path = "/livez"
 interval = 30
 timeout = 10
 
+# Outbound network. It is fixed at `create` and private ranges are blocked
+# either way, so the list must be complete before the instance exists.
+#
+# Sign-in: the OpenID Connect issuer (discovery, token and key endpoints).
+# A staging instance lists id.staging.enclava.ai instead.
 [[egress.allow]]
-host = "inference.tinfoil.sh"
+host = "id.enclava.ai"
+ports = [443]
+
+# LLM router. PROVISIONER: REPLACE THIS VALUE with the host of
+# OPENAI_COMPATIBLE_BASE_URL before `create`. The reserved name below never
+# resolves, so an instance created without replacing it has no inference.
+[[egress.allow]]
+host = "router-host.invalid"
+ports = [443]
+
+# Connectors, the public API each one calls. A Jira source calls the client's
+# own site (<site>.atlassian.net), and a self-hosted GitLab or GitHub
+# Enterprise its own host: add that host here before `create` for a client
+# that needs it. The same holds for outbound MCP tool servers.
+#
+# Slack: Web API and OAuth code exchange.
+[[egress.allow]]
+host = "slack.com"
+ports = [443]
+
+# GitHub: API, and OAuth code exchange on github.com.
+[[egress.allow]]
+host = "api.github.com"
 ports = [443]
 
 [[egress.allow]]
-host = "atc.tinfoil.sh"
+host = "github.com"
+ports = [443]
+
+# GitLab.com.
+[[egress.allow]]
+host = "gitlab.com"
+ports = [443]
+
+# Linear.
+[[egress.allow]]
+host = "api.linear.app"
+ports = [443]
+
+# Notion: API and OAuth token exchange.
+[[egress.allow]]
+host = "api.notion.com"
+ports = [443]
+
+# Microsoft Teams: Graph API and its token endpoint.
+[[egress.allow]]
+host = "graph.microsoft.com"
 ports = [443]
 
 [[egress.allow]]
-host = "github-proxy.tinfoil.sh"
+host = "login.microsoftonline.com"
+ports = [443]
+
+# Google Drive: Drive and Sheets APIs and the OAuth token endpoint.
+[[egress.allow]]
+host = "www.googleapis.com"
 ports = [443]
 
 [[egress.allow]]
-host = "kds-proxy.tinfoil.sh"
+host = "sheets.googleapis.com"
 ports = [443]
 
 [[egress.allow]]
-host = "tdx-proxy.tinfoil.sh"
-ports = [443]
-
-[[egress.allow]]
-host = "tuf-repo-cdn.sigstore.dev"
-ports = [443]
-
-[[egress.allow]]
-host = "rekor.sigstore.dev"
-ports = [443]
-
-[[egress.allow]]
-host = "log2025-1.rekor.sigstore.dev"
-ports = [443]
-
-[[egress.allow]]
-host = "fulcio.sigstore.dev"
-ports = [443]
-
-[[egress.allow]]
-host = "timestamp.sigstore.dev"
-ports = [443]
-
-[[egress.allow]]
-host = "ctfe.sigstore.dev"
+host = "oauth2.googleapis.com"
 ports = [443]

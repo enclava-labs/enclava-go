@@ -44,8 +44,10 @@ jobs:
           file: ./Dockerfile
           platforms: linux/amd64
           push: true
+          # Only main moves :latest; other refs publish their commit tag
+          # alone (a comment inside the tags block scalar would be a tag).
           tags: |
-            ${{ env.IMAGE }}:latest
+            ${{ github.ref == 'refs/heads/main' && format('{0}:latest', env.IMAGE) || '' }}
             ${{ env.IMAGE }}:${{ steps.gitmeta.outputs.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max

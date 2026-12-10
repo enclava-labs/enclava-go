@@ -29,11 +29,13 @@ type dashboardLoginData struct {
 
 // dashboardLoginView wraps dashboardLoginData for auth/login.tmpl: the
 // standalone document adds the org name and theme class without touching the
-// shared login-data type or any of its builders.
+// shared login-data type or any of its builders. PasswordDisabled drops the
+// local sign-in form, leaving the provider links.
 type dashboardLoginView struct {
 	dashboardLoginData
-	Org   string
-	Theme string
+	Org              string
+	Theme            string
+	PasswordDisabled bool
 }
 
 // dashboardErrorView is the whole errors.tmpl data model: fixed copy, org

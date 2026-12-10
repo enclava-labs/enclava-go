@@ -192,12 +192,13 @@ func (o *OIDCService) CompleteFlow(ctx context.Context, tenantID, state, code, r
 	var claims struct {
 		Email         string `json:"email"`
 		EmailVerified bool   `json:"email_verified"`
+		Name          string `json:"name"`
 	}
 	if err := idToken.Claims(&claims); err != nil {
 		return FlowResult{}, fmt.Errorf("id_token claims: %w", err)
 	}
 	return o.resolveIdentity(ctx, tenantID, p, idToken.Subject,
-		strings.ToLower(strings.TrimSpace(claims.Email)), claims.EmailVerified, row.ReturnTo)
+		strings.ToLower(strings.TrimSpace(claims.Email)), claims.EmailVerified, claims.Name, row.ReturnTo)
 }
 
 // EnabledProviders lists the tenant's enabled provider rows for the login
@@ -240,12 +241,17 @@ func (o *OIDCService) flowClientFull(ctx context.Context, tenantID, providerID, 
 	if err != nil {
 		return OIDCProvider{}, oauth2.Config{}, nil, err
 	}
+	scopes := []string{oidc.ScopeOpenID, "email"}
+	if p.EnvManaged {
+		// Only the provider that creates users needs a display name for them.
+		scopes = append(scopes, "profile")
+	}
 	conf := oauth2.Config{
 		ClientID:     p.ClientID,
 		ClientSecret: secret,
 		Endpoint:     discovered.Endpoint(),
 		RedirectURL:  redirectBase + p.RedirectPath,
-		Scopes:       []string{oidc.ScopeOpenID, "email"},
+		Scopes:       scopes,
 	}
 	return p, conf, discovered.Verifier(&oidc.Config{ClientID: p.ClientID}), nil
 }

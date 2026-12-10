@@ -41,6 +41,9 @@ type SessionAuth struct {
 	loginAcctsMu   sync.Mutex
 	loginAccts     map[string]time.Time
 	trustProxy     bool
+	// passwordDisabled is LOCAL_PASSWORD_LOGIN=false: no password form, and
+	// no handler verifies a password on the way to a session.
+	passwordDisabled bool
 }
 
 // NewSessionAuth builds the handler set. oidc may be nil — provider links
@@ -61,6 +64,12 @@ func NewSessionAuth(authSvc *auth.Service, oidc *auth.OIDCService, sessionTTL ti
 
 func (s *SessionAuth) SetTrustProxy(trust bool) {
 	s.trustProxy = trust
+}
+
+// SetLocalPasswordLogin turns the local password paths (sign-in form and
+// the OIDC link confirmation) on or off; they are on unless this is called.
+func (s *SessionAuth) SetLocalPasswordLogin(enabled bool) {
+	s.passwordDisabled = !enabled
 }
 
 // loginAccountCap bounds distinct tenant+email buckets so a spray of
@@ -150,15 +159,49 @@ func (s *SessionAuth) tenantID(r *http.Request) (string, error) {
 func (s *SessionAuth) renderLogin(w http.ResponseWriter, r *http.Request, data dashboardLoginData) {
 	setNoStoreHeaders(w)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if s.passwordDisabled && data.LinkToken == "" && data.Providers == nil {
+		// Without the password form the provider links are the page's only
+		// way forward, so error renders carry them too.
+		data.Providers = s.enabledProviders(r)
+	}
 	view := dashboardLoginView{
 		dashboardLoginData: data,
 		Org:                s.orgName(r.Context()),
 		Theme:              themeClass(r),
+		PasswordDisabled:   s.passwordDisabled,
 	}
 	if err := s.templates.ExecuteTemplate(w, "login.tmpl", view); err != nil {
 		log.Printf("failed to render login page: %v", err)
 		WriteOpenAIError(w, http.StatusInternalServerError, "internal server error", "server_error", "login_render_failed")
 	}
+}
+
+func (s *SessionAuth) enabledProviders(r *http.Request) []auth.OIDCProvider {
+	if s.oidc == nil {
+		return nil
+	}
+	tenantID, err := s.tenantID(r)
+	if err != nil {
+		return nil
+	}
+	providers, err := s.oidc.EnabledProviders(r.Context(), tenantID)
+	if err != nil {
+		return nil
+	}
+	return providers
+}
+
+// refusePassword answers a password submission while local password login
+// is off: nothing is parsed or verified, so no credential reaches a check.
+func (s *SessionAuth) refusePassword(w http.ResponseWriter, r *http.Request) bool {
+	if !s.passwordDisabled {
+		return false
+	}
+	setNoStoreHeaders(w)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusForbidden)
+	s.renderLogin(w, r, dashboardLoginData{Error: "Password sign-in is disabled"})
+	return true
 }
 
 // HandleLogin serves GET (render) and POST (local credential login).
@@ -178,19 +221,13 @@ func (s *SessionAuth) handleLoginGet(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/dashboard", http.StatusSeeOther)
 		return
 	}
-	returnTo := returnToParam(r)
-	data := dashboardLoginData{ReturnTo: returnTo}
-	if s.oidc != nil {
-		if tenantID, err := s.tenantID(r); err == nil {
-			if providers, err := s.oidc.EnabledProviders(r.Context(), tenantID); err == nil {
-				data.Providers = providers
-			}
-		}
-	}
-	s.renderLogin(w, r, data)
+	s.renderLogin(w, r, dashboardLoginData{ReturnTo: returnToParam(r), Providers: s.enabledProviders(r)})
 }
 
 func (s *SessionAuth) handleLoginPost(w http.ResponseWriter, r *http.Request) {
+	if s.refusePassword(w, r) {
+		return
+	}
 	setNoStoreHeaders(w)
 	if err := r.ParseForm(); err != nil {
 		s.renderLogin(w, r, dashboardLoginData{Error: "Invalid form submission"})
@@ -278,7 +315,7 @@ func (s *SessionAuth) HandleOIDCStart(w http.ResponseWriter, r *http.Request) {
 		WriteUnauthorized(w, "sign-in is not available")
 		return
 	}
-	flow, err := s.oidc.BeginFlow(r.Context(), tenantID, providerID, returnTo, externalBase(r))
+	flow, err := s.oidc.BeginFlow(r.Context(), tenantID, providerID, returnTo, requestOrigin(r, s.trustProxy))
 	if err != nil {
 		log.Printf("oidc begin for provider %q: %v", providerID, err)
 		s.renderLogin(w, r, dashboardLoginData{Error: "OIDC sign-in could not start"})
@@ -306,11 +343,17 @@ func (s *SessionAuth) HandleOIDCCallback(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	res, err := s.oidc.CompleteFlow(r.Context(), tenantID,
-		r.URL.Query().Get("state"), r.URL.Query().Get("code"), externalBase(r))
+		r.URL.Query().Get("state"), r.URL.Query().Get("code"), requestOrigin(r, s.trustProxy))
 	if err != nil {
 		s.recordSecurityAudit(r, auth.Principal{TenantID: tenantID}, "auth.login.failed", "session", "", "failure")
 		log.Printf("oidc callback: %v", err)
 		s.renderLogin(w, r, dashboardLoginData{Error: "OIDC sign-in failed"})
+		return
+	}
+	if res.LinkRequired && s.passwordDisabled {
+		// The link step proves the account with its password, which is off.
+		s.recordSecurityAudit(r, auth.Principal{TenantID: tenantID}, "auth.login.failed", "session", "", "failure")
+		s.renderLogin(w, r, dashboardLoginData{Error: "This sign-in is not connected to an account"})
 		return
 	}
 	if res.LinkRequired {
@@ -342,6 +385,9 @@ func (s *SessionAuth) HandleLinkIdentity(w http.ResponseWriter, r *http.Request)
 	}
 	if s.oidc == nil {
 		WriteUnauthorized(w, "OIDC login is not configured")
+		return
+	}
+	if s.refusePassword(w, r) {
 		return
 	}
 	setNoStoreHeaders(w)
@@ -558,9 +604,9 @@ func sameOriginMutation(r *http.Request, trustProxy bool) bool {
 	return true
 }
 
-// requestOrigin is the origin the browser addresses (the externalBase
-// scheme://host shape), honoring forwarded proto/host only when the
-// deployment trusts proxy headers.
+// requestOrigin is the origin the browser addresses (scheme://host) —
+// also the base of the callback URI an OIDC provider returns to — honoring
+// forwarded proto/host only when the deployment trusts proxy headers.
 func requestOrigin(r *http.Request, trustProxy bool) string {
 	scheme := "https"
 	if r.TLS == nil {
@@ -619,16 +665,6 @@ func safeLocalRedirect(target string) bool {
 		return false
 	}
 	return !u.IsAbs() && u.Host == "" && strings.HasPrefix(target, "/")
-}
-
-// externalBase is the deployment's external origin as the browser sees it —
-// the callback URI the provider must return to.
-func externalBase(r *http.Request) string {
-	scheme := "https"
-	if r.TLS == nil {
-		scheme = "http"
-	}
-	return scheme + "://" + r.Host
 }
 
 // oidcProviderSegment extracts {provider} from /auth/oidc/{provider}/start
