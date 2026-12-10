@@ -37,9 +37,8 @@ RUN apt-get update \
 	&& useradd -m -u 10001 -g app app \
 	&& install -d -o app -g app /data /run/enclava-extract
 
-COPY --from=build /out/app /usr/local/bin/app
-COPY docker/enclava-go-cap-entrypoint /usr/local/bin/enclava-go-cap-entrypoint
-RUN chmod 0555 /usr/local/bin/app /usr/local/bin/enclava-go-cap-entrypoint
+COPY --chmod=0555 --from=build /out/app /usr/local/bin/app
+COPY --chmod=0555 docker/enclava-go-cap-entrypoint /usr/local/bin/enclava-go-cap-entrypoint
 
 # The app alone: Compose runs it beside its own PostgreSQL and Qdrant
 # services, and as the extract-worker sidecar. Build with --target runtime.
@@ -63,9 +62,8 @@ RUN apt-get update \
 	&& sed -ri 's/#(create_main_cluster) .*$/\1 = false/' /etc/postgresql-common/createcluster.conf \
 	&& DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends postgresql-17 libunwind8 \
 	&& rm -rf /var/lib/apt/lists/*
-COPY --from=qdrant /qdrant/qdrant /usr/local/bin/qdrant
-COPY docker/standalone-entrypoint.sh /usr/local/bin/standalone-entrypoint.sh
-RUN chmod 0555 /usr/local/bin/qdrant /usr/local/bin/standalone-entrypoint.sh
+COPY --chmod=0555 --from=qdrant /qdrant/qdrant /usr/local/bin/qdrant
+COPY --chmod=0555 docker/standalone-entrypoint.sh /usr/local/bin/standalone-entrypoint.sh
 
 USER 10001:10001
 EXPOSE 8080

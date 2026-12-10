@@ -113,7 +113,18 @@ done
 
 # Wait for the keys the app insists on, then load them the same way the
 # app's entrypoint does.
+# The delivered config sits on the per-boot state tmpfs, so it is empty on
+# every restart until the platform re-delivers after claim and unlock — a
+# wait that nothing bounds when the start operation stalls. Keys already
+# delivered on an earlier boot are mirrored to the encrypted volume, so a
+# restart boot starts from the last delivered set; anything freshly
+# delivered still wins, because the restore only fills keys /state lacks.
+PERSIST_CONFIG_DIR="$DATA/.enclava/config"
 for key in $(printf '%s' "${ENCLAVA_REQUIRED_CONFIG_KEYS:-}" | tr ',' ' '); do
+	if [ ! -s "$CONFIG_DIR/$key" ] && [ -s "$PERSIST_CONFIG_DIR/$key" ]; then
+		mkdir -p "$CONFIG_DIR"
+		cat "$PERSIST_CONFIG_DIR/$key" > "$CONFIG_DIR/$key"
+	fi
 	while [ ! -s "$CONFIG_DIR/$key" ]; do
 		require_stores
 		echo "standalone: waiting for encrypted config key: $key" >&2
@@ -121,12 +132,14 @@ for key in $(printf '%s' "${ENCLAVA_REQUIRED_CONFIG_KEYS:-}" | tr ',' ' '); do
 	done
 done
 if [ -d "$CONFIG_DIR" ]; then
+	mkdir -p "$PERSIST_CONFIG_DIR"
 	for path in "$CONFIG_DIR"/*; do
 		[ -f "$path" ] || continue
 		key="$(basename "$path")"
 		case "$key" in
 			''|*[!A-Za-z0-9_]*) continue ;;
 		esac
+		cat "$path" > "$PERSIST_CONFIG_DIR/$key"
 		export "$key=$(cat "$path")"
 	done
 fi
